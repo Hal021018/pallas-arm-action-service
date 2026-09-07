@@ -1,0 +1,22 @@
+[Unit]
+Description=Pallas Unified Single/Dual Arm Motion ROS2 Service
+Wants=network-online.target
+After=network-online.target
+Conflicts=pallas_robot.service pallas_dual_arm_actions.service
+
+[Service]
+Type=simple
+User=aidlux
+WorkingDirectory=/home/aidlux
+Environment="PYTHONUNBUFFERED=1"
+ExecStartPre=/usr/bin/test -f /home/aidlux/dual_arm_motion_actions.py
+ExecStartPre=/usr/bin/python3 -m py_compile /home/aidlux/dual_arm_motion_actions.py
+ExecStartPre=/bin/bash -n /home/aidlux/start_dual_arm_motion.sh
+ExecStart=/bin/bash /home/aidlux/start_dual_arm_motion.sh
+Restart=always
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

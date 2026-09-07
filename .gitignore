@@ -1,0 +1,15 @@
+# Python generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Generated deployment packages and runtime output
+*.zip
+*.log
+
+# Editor and operating-system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
