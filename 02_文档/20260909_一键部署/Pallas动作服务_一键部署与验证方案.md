@@ -5,7 +5,7 @@
 当前 Python 基线 SHA-256：
 
 ```text
-3bfcae3fd3a2dcbcfcaf2c3e6b688e3259f028541d5bc87581f599f2f26a6ac0
+a0a8d0f0b8e4ae07fa15b160428bf15d98ca1b9e8f6e6bd57a2f0fadbfa97725
 ```
 
 后续更新 Python 后，应使用该次发布的新哈希。
@@ -211,7 +211,7 @@ ros2 topic echo /dual_arm_xcdl_action_status \
 | 测试 | 操作 | 通过条件 |
 | --- | --- | --- |
 | 正常生命周期 | 连续发送两次 `wave` | 两次均完整执行；动作后 `ready`；无永久 busy；服务不重启 |
-| 急停恢复 | 按下急停、松开、发送 `recover`、再发送 `wave` | 依次出现 `physical_alarm`、`recover_required`、`ready`；wave 成功 |
+| 急停恢复 | 按下急停、松开、发送 `recover`、再发送 `wave` | 依次出现 `physical_alarm`、`recover_required`、`ready`；recover 不调用 SDK；wave 成功 |
 | 手柄占用 | 手柄控制时发送动作，再断开手柄 | 占用时 `handle_busy`；约每 5 秒探测；释放后 `ready`；下一条动作成功 |
 | dance | 标记底盘初始方向后发送 `dance` | 手臂阶段完整；底盘不无限旋转并回到起始方向附近；最终 `ready` |
 
@@ -236,7 +236,7 @@ ros2 topic pub --once /dual_arm_xcdl_action \
   std_msgs/msg/String "{data: dance}"
 ```
 
-正常动作和 recover 收尾都应先去使能再断连。需要验证实际强电状态时，在服务回到 `ready` 且没有其他客户端占用后，使用独立的只读 `get_state()` 脚本确认 `state[0] == 0`。
+正常动作收尾应先去使能再断连。`recover` 只清除服务内部急停锁定，不连接控制器、不清警、不上电，因此也没有控制器会话需要关闭。需要验证普通动作结束后的实际强电状态时，在服务回到 `ready` 且没有其他客户端占用后，使用独立的只读 `get_state()` 脚本确认 `state[0] == 0`。
 
 ## 8. 最终验收
 
@@ -262,7 +262,7 @@ sudo journalctl -u pallas_dual_arm_motion.service \
 - 找不到 ROS 节点或状态 Topic。
 - 出现 Traceback，或 `NRestarts` 持续增长。
 - 动作后永久 busy／handle_busy。
-- 正常动作或 recover 后没有完成去使能、断连。
+- 正常动作后没有完成去使能、断连。
 - recover 后无法执行下一条动作。
 - dance 提前错误结束、底盘持续旋转或未停止。
 

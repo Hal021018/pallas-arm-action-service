@@ -74,12 +74,6 @@ ABORT_SETTLE_TIMEOUT_SEC = 5.0
 LIMIT_CHECK_AXIS_COUNT = 7
 RECOVERY_ALARM_SETTLE_SEC = 1.0
 RECOVERY_POWER_SETTLE_SEC = 1.0
-# Immediately after a physical E-stop is released, the pendant/controller can
-# hold its previous TCP owner for a few seconds.  Recovery is non-motion, so a
-# short bounded connection retry is safe and avoids forcing an operator to
-# resend recover for this transient handoff.
-RECOVER_CONNECT_RETRY_COUNT = 5
-RECOVER_CONNECT_RETRY_SEC = 1.0
 # After -20035, a dedicated worker probes only controller connection ownership.
 # It never powers the arm, adds a robot, clears alarms, or sends motion.
 HANDLE_RELEASE_PROBE_INTERVAL_SEC = 5.0
@@ -858,9 +852,8 @@ class Arm:
         if enable_power:
             self.controller.set_power_enable(True)
         self.robot = self.controller.add_robot(1)
-        # A recovery session must be able to connect while an alarm is still
-        # latched.  Do not send profile/speed macro commands before its
-        # clear_alarm -> power-enable sequence has completed.
+        # A controller-only caller may explicitly defer power and motion
+        # setup.  Normal actions keep the default powered path.
         if enable_power:
             self.robot.set_speed(SPEED)
             self.robot.set_profile(ACTION_PROFILE)
@@ -1641,92 +1634,6 @@ class DualArmActions:
         if release_hand and self.hand:
             self.hand.open()
         self.move_both(ZERO, ZERO, "回零")
-
-    def recover(self) -> None:
-        """Restore power after E-stop release; never sends motion.
-
-        ``check_error`` and ``clear_alarm`` only maintain diagnostic output.
-        They are deliberately best-effort and must not gate power restoration.
-        The controller's ``set_power_enable(True)`` result is the authority for
-        whether recovery succeeded.
-        """
-        self._check_interruption("软件恢复")
-
-        for arm in self.active_arms:
-            if arm.controller is None:
-                raise RuntimeError(f"软件恢复：{arm.label}控制器未连接")
-            try:
-                errors = arm.controller.check_error(timeout=1000)
-            except Exception as exc:
-                errors = []
-                self.warn(
-                    f"软件恢复：读取{arm.label}清警前诊断失败：{exc}；"
-                    "诊断读取不阻止重新上电"
-                )
-            if errors:
-                self.info(f"软件恢复：{arm.label}清警前诊断={errors!r}")
-                try:
-                    arm.controller.clear_alarm(robot_index=1, axis_index=0, error_type=1)
-                    self.info(f"软件恢复：已请求清除{arm.label}诊断输出")
-                except Exception as exc:
-                    self.warn(
-                        f"软件恢复：清除{arm.label}诊断输出失败：{exc}；"
-                        "clear_alarm 不影响重新上电，继续执行"
-                    )
-            else:
-                self.info(f"软件恢复：{arm.label}无诊断输出，跳过 clear_alarm")
-
-        for arm in self.active_arms:
-            arm.controller.set_power_enable(True, robot_id=1)
-            self.info(f"软件恢复：{arm.label}重新上电成功")
-        self._wait_interruptibly(RECOVERY_POWER_SETTLE_SEC, "软件恢复上电等待")
-
-        for arm in self.active_arms:
-            try:
-                errors = arm.controller.check_error(timeout=1000)
-            except Exception as exc:
-                self.warn(
-                    f"软件恢复：读取{arm.label}上电后诊断失败：{exc}；"
-                    "不改变已成功的上电结果"
-                )
-                continue
-            if errors:
-                self.warn(
-                    f"软件恢复：{arm.label}上电后仍有诊断输出={errors!r}；"
-                    "仅记录，不影响本次上电成功"
-                )
-            else:
-                self.info(f"软件恢复：{arm.label}上电后无诊断输出")
-        self.info("软件恢复完成：机械臂已重新上电，未发送任何运动指令")
-
-    def connect_for_recover(self) -> None:
-        """Connect both controllers for a non-motion recovery, with a bounded
-        retry only for the known temporary owner-conflict error (-20035)."""
-        last_exc: Optional[Exception] = None
-        for attempt in range(1, RECOVER_CONNECT_RETRY_COUNT + 1):
-            try:
-                self.connect(enable_power=False, initialize_hand=False)
-                return
-            except Exception as exc:
-                last_exc = exc
-                # connect() may have opened one controller before the other
-                # reports busy. Release every partial handle before retrying.
-                if self.dual_enabled:
-                    self.left.close()
-                self.right.close()
-                if not (extract_error_codes(exc) & CONTROLLER_BUSY_CODES):
-                    raise
-                if attempt == RECOVER_CONNECT_RETRY_COUNT:
-                    break
-                self.warn(
-                    f"recover 连接被其他客户端占用 (-20035)，"
-                    f"{RECOVER_CONNECT_RETRY_SEC:.0f}s 后重试 "
-                    f"({attempt}/{RECOVER_CONNECT_RETRY_COUNT})"
-                )
-                self._wait_interruptibly(RECOVER_CONNECT_RETRY_SEC, "recover 等待控制器释放")
-        raise MotionFailure(
-            f"recover 连接在 {RECOVER_CONNECT_RETRY_COUNT} 次尝试后仍被其他客户端占用：{last_exc}"
-        ) from last_exc
 
     def _limit_candidates(
         self,
@@ -3122,12 +3029,15 @@ class DualArmActionNode(Node):
         force_process_restart = False
         try:
             if action == "recover":
-                # Recover is deliberately non-motion: no power request occurs
-                # until its clear-alarm -> settle -> power sequence.
-                arms.connect_for_recover()
-                arms.recover()
+                # /e_stop=0 is authoritative for controller recovery.  This
+                # command only acknowledges that released state in the service;
+                # it must not connect, clear alarms, power-enable, or move.
                 self._clear_physical_alarm_latch()
                 self._clear_e_stop_recover_requirement()
+                self.get_logger().info(
+                    "recover 完成：已确认 /e_stop=0 并清除服务急停锁定；"
+                    "未连接控制器、未清警、未上电、未发送运动"
+                )
                 outcome, release_hand = "recovered", False
             elif action == "gozero":
                 # gozero is a system action rather than a migrated right_*
