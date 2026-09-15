@@ -171,6 +171,12 @@ DANCE_FINAL_CORRECTION_MAX_RAD = math.radians(90.0)
 DANCE_FINAL_CORRECTION_MAX_ANGULAR_SPEED = 0.4
 DANCE_FINAL_CORRECTION_COMMAND_SCALE = 1.5
 DANCE_FINAL_CORRECTION_COMMAND_ALLOWANCE_RAD = math.radians(15.0)
+# Shutdown is deliberately bounded.  If a native SDK call remains inside the
+# controller after this window, the process is terminated by ``main`` instead
+# of destroying ROS objects or touching the same SDK handle from another
+# thread.
+SHUTDOWN_JOIN_TIMEOUT_SEC = 10.0
+SHUTDOWN_MONITOR_JOIN_TIMEOUT_SEC = 2.0
 # Stretch consists of two deliberately tuned static poses.  In the second pose
 # both arms extend at J1=170 while retaining their independent J2 values.
 STRETCH_READY_RIGHT = (60, 14, -30, 93, 63, 0, 0, 0, 0)
@@ -745,6 +751,31 @@ class MotionSnapshot:
     max_speed_rad_s: float
 
 
+def _require_finite_axes(
+    values: Iterable[float],
+    label: str,
+    minimum_axes: int = LIMIT_CHECK_AXIS_COUNT,
+) -> List[float]:
+    """Return a finite feedback/target vector or fail closed.
+
+    PallasSDK normally reports seven arm joints, but an empty, truncated, or
+    non-finite response must never be reduced to zero by a safety predicate.
+    Keeping this check in one helper makes every position/speed/limit caller
+    use the same minimum-axis and finite-value contract.
+    """
+    try:
+        converted = [float(value) for value in values]
+    except (TypeError, ValueError) as exc:
+        raise MotionFailure(f"{label}：反馈包含不可解析的关节值") from exc
+    if len(converted) < minimum_axes:
+        raise MotionFailure(
+            f"{label}：反馈轴数不足（收到 {len(converted)}，至少需要 {minimum_axes}）"
+        )
+    if not all(math.isfinite(value) for value in converted):
+        raise MotionFailure(f"{label}：反馈包含 NaN/Inf 等非有限关节值")
+    return converted
+
+
 @dataclass
 class ActionSession:
     """Cross-thread request state; only the worker thread may access the SDK."""
@@ -907,6 +938,10 @@ class Arm:
     def move_to(self, pose: Sequence[float]) -> None:
         if self.robot is None:
             raise RuntimeError(f"{self.label} 未连接")
+        # Do not allow a malformed target to reach the native SDK.  The first
+        # seven values are the arm joints; any auxiliary values are also
+        # required to be finite before constructing LocationJ.
+        _require_finite_axes(pose, f"{self.label} 目标点")
         self.robot.move_j(
             LocationJ(*[float(v) for v in pose]),
             timeout=MOTION_COMMAND_TIMEOUT_MS,
@@ -915,16 +950,22 @@ class Arm:
     def snapshot(self, target: Sequence[float]) -> MotionSnapshot:
         if self.robot is None:
             raise RuntimeError(f"{self.label} 未连接")
-        position = [float(value) for value in self.robot.get_joint_pos(timeout=1000).toList()]
-        speed = [float(value) for value in self.robot.get_joint_speed(timeout=1000)]
-        axis_count = min(LIMIT_CHECK_AXIS_COUNT, len(target), len(position))
+        target_values = _require_finite_axes(target, f"{self.label} 目标点")
+        position = _require_finite_axes(
+            self.robot.get_joint_pos(timeout=1000).toList(),
+            f"{self.label} 位置反馈",
+        )
+        speed = _require_finite_axes(
+            self.robot.get_joint_speed(timeout=1000),
+            f"{self.label} 速度反馈",
+        )
+        axis_count = LIMIT_CHECK_AXIS_COUNT
         max_error = max(
-            (abs(position[index] - float(target[index])) for index in range(axis_count)),
-            default=0.0,
+            abs(position[index] - target_values[index])
+            for index in range(axis_count)
         )
         max_speed = max(
-            (abs(speed[index]) for index in range(min(axis_count, len(speed)))),
-            default=0.0,
+            abs(speed[index]) for index in range(axis_count)
         )
         return MotionSnapshot(position, speed, max_error, max_speed)
 
@@ -956,11 +997,49 @@ class DualArmActions:
         # subsequent clear/read can omit the ``Axis:N`` detail needed to make
         # a safe, single-axis limit recovery decision.
         self._last_controller_error_text: Dict[str, str] = {}
+        # ``move_j`` is dispatched from per-arm worker threads.  Keep an
+        # explicit native-call ledger so timeout/error cleanup can prove that
+        # no SDK handle is touched while a worker is still inside native code.
+        self._native_call_lock = threading.Lock()
+        self._native_calls_in_flight: Dict[Tuple[int, str], str] = {}
 
     @property
     def active_arms(self) -> Tuple[Arm, ...]:
         """Controllers owned by this host capability."""
         return (self.right, self.left) if self.dual_enabled else (self.right,)
+
+    def _native_call_started(self, arm: Arm, operation: str) -> None:
+        key = (threading.get_ident(), arm.label)
+        with self._native_call_lock:
+            self._native_calls_in_flight[key] = operation
+
+    def _native_call_finished(self, arm: Arm) -> None:
+        key = (threading.get_ident(), arm.label)
+        with self._native_call_lock:
+            self._native_calls_in_flight.pop(key, None)
+
+    def native_call_details(self) -> Tuple[str, ...]:
+        with self._native_call_lock:
+            return tuple(
+                f"{label}:{operation}"
+                for (_, label), operation in self._native_calls_in_flight.items()
+            )
+
+    def native_call_in_flight(self) -> bool:
+        with self._native_call_lock:
+            return bool(self._native_calls_in_flight)
+
+    def _invoke_sdk_when_idle(self, callback: Callable[[], Any]) -> Tuple[bool, Any]:
+        """Run a diagnostic/stop SDK call only when no native worker is live.
+
+        The ledger lock is held across the callback.  Thus a worker cannot
+        enter ``move_j`` between the idle check and a cleanup call, while a
+        live worker makes the caller fail closed without touching the SDK.
+        """
+        with self._native_call_lock:
+            if self._native_calls_in_flight:
+                return False, None
+            return True, callback()
 
     def connect(
         self,
@@ -1029,6 +1108,13 @@ class DualArmActions:
             raise
 
     def close(self, release_hand: bool = True) -> bool:
+        if self.native_call_in_flight():
+            self._safe_to_disconnect = False
+            self.warn(
+                "原生 SDK 调用仍未返回，禁止灵巧手/去使能/disconnect；"
+                f"等待进程级安全退出：{self.native_call_details()}"
+            )
+            return False
         if not self._safe_to_disconnect:
             self.warn("未确认双臂静止，跳过 disconnect，交由 systemd 重启释放 SDK 资源")
             return False
@@ -1069,6 +1155,13 @@ class DualArmActions:
         False makes the caller terminate the process so the OS closes every
         remaining socket and systemd starts a clean instance.
         """
+        if self.native_call_in_flight():
+            self._safe_to_disconnect = False
+            self.warn(
+                f"错误清理：{reason}；原生 SDK 调用仍未返回，"
+                f"禁止 abort/读反馈/去使能/disconnect：{self.native_call_details()}"
+            )
+            return False
         if not any(arm.is_connected for arm in self.active_arms):
             return True
         if self._motion_active:
@@ -1081,7 +1174,15 @@ class DualArmActions:
         if arm.controller is None:
             return "controller not connected"
         try:
-            return repr(arm.controller.check_error(timeout=1000))
+            allowed, result = self._invoke_sdk_when_idle(
+                lambda: arm.controller.check_error(timeout=1000)
+            )
+            if not allowed:
+                return (
+                    "SDK call in flight; diagnostics deferred: "
+                    + ", ".join(self.native_call_details())
+                )
+            return repr(result)
         except Exception as exc:
             return f"read failed: {exc}"
 
@@ -1134,12 +1235,17 @@ class DualArmActions:
             self._check_interruption(phase)
             if arm.robot is None:
                 raise RuntimeError(f"{phase}：{arm.label} 未连接")
-            checked_axis_count = min(LIMIT_CHECK_AXIS_COUNT, len(pose))
+            pose_values = _require_finite_axes(pose, f"{phase}：{arm.label} 目标点")
+            checked_axis_count = LIMIT_CHECK_AXIS_COUNT
             for axis in range(1, checked_axis_count + 1):
                 self._check_interruption(phase)
-                raw_limits = [float(value) for value in arm.robot.get_limit(axis, timeout=1000)]
+                raw_limits = _require_finite_axes(
+                    arm.robot.get_limit(axis, timeout=1000),
+                    f"{phase}：{arm.label} J{axis} 限位反馈",
+                    minimum_axes=2,
+                )
                 lower, upper = min(raw_limits), max(raw_limits)
-                target = float(pose[axis - 1])
+                target = pose_values[axis - 1]
                 if target < lower or target > upper:
                     violations.append(
                         f"{arm.label} J{axis}={target:.3f} 超出 [{lower:.3f}, {upper:.3f}]"
@@ -1151,12 +1257,28 @@ class DualArmActions:
 
     def _abort_and_confirm_stopped(self, reason: str) -> bool:
         """Stop both arms without racing a live SDK call, then verify low speed."""
+        if self.native_call_in_flight():
+            self._safe_to_disconnect = False
+            self.warn(
+                f"{reason}：原生 SDK 调用仍未返回，禁止 abort/读反馈；"
+                f"{self.native_call_details()}"
+            )
+            return False
         self.warn(f"运动异常，正在停止双臂：{reason}")
         for arm in self.active_arms:
             if arm.robot is None:
                 continue
             try:
-                arm.robot.abort(timeout=MOTION_COMMAND_TIMEOUT_MS)
+                allowed, _ = self._invoke_sdk_when_idle(
+                    lambda: arm.robot.abort(timeout=MOTION_COMMAND_TIMEOUT_MS)
+                )
+                if not allowed:
+                    self._safe_to_disconnect = False
+                    self.warn(
+                        f"{arm.label} abort 被原生 SDK 调用占用；"
+                        f"{self.native_call_details()}"
+                    )
+                    return False
                 self.info(f"{arm.label} abort 已发送")
             except Exception as exc:
                 self.warn(f"{arm.label} abort 失败：{exc}; errors={self._controller_errors(arm)}")
@@ -1175,8 +1297,21 @@ class DualArmActions:
                 if arm.robot is None:
                     continue
                 try:
-                    speed = [abs(float(value)) for value in arm.robot.get_joint_speed(timeout=1000)]
-                    max_speed = max(speed[:LIMIT_CHECK_AXIS_COUNT], default=0.0)
+                    allowed, raw_speed = self._invoke_sdk_when_idle(
+                        lambda: arm.robot.get_joint_speed(timeout=1000)
+                    )
+                    if not allowed:
+                        self._safe_to_disconnect = False
+                        self.warn(
+                            f"{arm.label} 停止确认被原生 SDK 调用占用；"
+                            f"{self.native_call_details()}"
+                        )
+                        return False
+                    speed = _require_finite_axes(
+                        raw_speed,
+                        f"{arm.label} 停止确认速度反馈",
+                    )
+                    max_speed = max(abs(value) for value in speed[:LIMIT_CHECK_AXIS_COUNT])
                     if max_speed > SPEED_TOLERANCE_RAD_S:
                         quiet = False
                 except Exception as exc:
@@ -1328,9 +1463,15 @@ class DualArmActions:
             if self.cancel_event.is_set():
                 return
             try:
-                # This timestamp marks entry into the SDK call on each controller.
-                started_ns[arm.label] = time.monotonic_ns()
-                arm.move_to(pose)
+                self._native_call_started(arm, f"{phase} move_j")
+                try:
+                    # Register before the timestamp/SDK call so timeout
+                    # cleanup can never observe a live worker as idle during
+                    # this short Python hand-off window.
+                    started_ns[arm.label] = time.monotonic_ns()
+                    arm.move_to(pose)
+                finally:
+                    self._native_call_finished(arm)
             except Exception as exc:
                 errors[arm.label] = exc
 
@@ -1436,7 +1577,14 @@ class DualArmActions:
         self._last_controller_error_text = {}
         self.info(f"{phase}: dispatching right-arm target {list(pose)}")
         try:
-            self.right.move_to(pose)
+            # This call runs on the action worker itself, so it cannot race
+            # another SDK cleanup thread.  Keep the same ledger for shutdown
+            # diagnostics and for consistency with concurrent dispatch.
+            self._native_call_started(self.right, f"{phase} move_j")
+            try:
+                self.right.move_to(pose)
+            finally:
+                self._native_call_finished(self.right)
         except Exception as exc:
             self._last_motion_error_codes = {
                 self.right.label: extract_error_codes(exc),
@@ -1463,17 +1611,14 @@ class DualArmActions:
         while time.monotonic() < deadline:
             self._check_interruption(phase)
             try:
-                speed = [
-                    abs(float(value))
-                    for value in self.right.robot.get_joint_speed(timeout=1000)
-                ]
+                speed = _require_finite_axes(
+                    self.right.robot.get_joint_speed(timeout=1000),
+                    f"{phase}: joint-speed feedback",
+                )
             except Exception as exc:
                 self._fail_motion(f"{phase}: failed to read joint speed", exc)
                 return
-            max_speed = max(
-                speed[:LIMIT_CHECK_AXIS_COUNT],
-                default=0.0,
-            )
+            max_speed = max(abs(value) for value in speed[:LIMIT_CHECK_AXIS_COUNT])
             if max_speed <= SPEED_TOLERANCE_RAD_S:
                 settled_samples += 1
                 if settled_samples >= SETTLED_SAMPLES_REQUIRED:
@@ -1644,11 +1789,18 @@ class DualArmActions:
         """Return joints that can only be Jogged away from a configured limit."""
         if arm.robot is None:
             return []
-        joints = [float(value) for value in arm.robot.get_joint_pos(timeout=1000).toList()]
+        joints = _require_finite_axes(
+            arm.robot.get_joint_pos(timeout=1000).toList(),
+            f"{arm.label} 限位恢复位置反馈",
+        )
         candidates = []
-        checked_axis_count = min(LIMIT_CHECK_AXIS_COUNT, len(joints))
+        checked_axis_count = LIMIT_CHECK_AXIS_COUNT
         for axis in range(1, checked_axis_count + 1):
-            raw_limits = [float(value) for value in arm.robot.get_limit(axis, timeout=1000)]
+            raw_limits = _require_finite_axes(
+                arm.robot.get_limit(axis, timeout=1000),
+                f"{arm.label} J{axis} 限位反馈",
+                minimum_axes=2,
+            )
             lower, upper = min(raw_limits), max(raw_limits)
             current = joints[axis - 1]
             if current < lower:
@@ -1783,9 +1935,11 @@ class DualArmActions:
                     self._motion_active = False
 
             pulse_count += 1
-            current = float(
-                arm.robot.get_joint_pos(timeout=1000).toList()[axis - 1]
+            recovered_position = _require_finite_axes(
+                arm.robot.get_joint_pos(timeout=1000).toList(),
+                f"{arm.label} J{axis} 限位恢复位置反馈",
             )
+            current = recovered_position[axis - 1]
             actual_travel = abs(current - start_position)
             step_progress = direction * (current - last_current)
             total_progress = direction * (current - window_position)
@@ -2092,6 +2246,8 @@ class DualArmActionNode(Node):
         self._status_lock = threading.Lock()
         self._e_stop_lock = threading.Lock()
         self._chassis_lock = threading.Lock()
+        self._shutting_down = False
+        self._shutdown_event = threading.Event()
         self._current_status = "ready"
         self._session: Optional[ActionSession] = None
         self._handle_release_monitor_active = False
@@ -2112,6 +2268,10 @@ class DualArmActionNode(Node):
         self._chassis_reached_samples = 0
         self._chassis_active = False
         self._chassis_cancel_event: Optional[threading.Event] = None
+        # Separate lifecycle events prevent a normal action cleanup from
+        # relying on the shared action-cancel event.  In particular, a linear
+        # worker must stop before its final zero command is published.
+        self._chassis_stop_event = threading.Event()
         self._chassis_deadline: Optional[float] = None
         self._chassis_target_timeout_sec = 45.0
         self._chassis_kp = 1.3
@@ -2123,6 +2283,8 @@ class DualArmActionNode(Node):
         self._chassis_progress_window_yaw = 0.0
         self._chassis_failure_reason: Optional[str] = None
         self._chassis_thread: Optional[threading.Thread] = None
+        self._linear_workers_lock = threading.Lock()
+        self._linear_workers: Dict[int, Tuple[threading.Thread, threading.Event]] = {}
         self.actions: Dict[str, str] = {
             "fist": "fist", "抱拳": "fist",
             "stretch": "stretch", "伸懒腰": "stretch",
@@ -2160,28 +2322,97 @@ class DualArmActionNode(Node):
         )
 
     def _status(self, text: str) -> None:
+        """Atomically commit and publish a state outside caller-specific races."""
+        with self._state_lock:
+            self._status_locked(text)
+
+    def _status_locked(self, text: str) -> None:
+        """Commit/publish status while ``_state_lock`` is already held."""
+        if self._shutting_down:
+            return
         with self._status_lock:
             self._current_status = text
-        message = String()
-        message.data = text
-        self.publisher.publish(message)
+            message = String()
+            message.data = text
+            self.publisher.publish(message)
 
     def _republish_status(self) -> None:
-        with self._status_lock:
-            text = self._current_status
-        # handle_busy is an availability transition, not a periodic retry
-        # trigger.  Repeating it every second creates a command/status feedback
-        # loop in clients that retry when they receive this state.  The
-        # TRANSIENT_LOCAL publisher still retains the latest sample.
-        if text == "handle_busy":
-            return
-        message = String()
-        message.data = text
-        self.publisher.publish(message)
+        # Take the same lock order as _status/_status_locked.  A timer sample
+        # therefore cannot be published after a newer session transition.
+        with self._state_lock:
+            if self._shutting_down:
+                return
+            with self._status_lock:
+                text = self._current_status
+                # handle_busy is an availability transition, not a periodic
+                # retry trigger.  Repeating it every second creates a command/
+                # status feedback loop in clients that retry on this state.
+                if text == "handle_busy":
+                    return
+                message = String()
+                message.data = text
+                self.publisher.publish(message)
+
+    def shutdown(self, timeout_sec: float = SHUTDOWN_JOIN_TIMEOUT_SEC) -> bool:
+        """Stop owned workers before ROS destruction, with a bounded fallback.
+
+        The main thread never cleans an SDK handle owned by the action worker.
+        It first rejects new commands, asks the current session and chassis
+        workers to stop, then waits for the action worker's own ``finally`` to
+        power-disable/disconnect.  A blocked native call is not force-aborted;
+        ``main`` terminates the process after this bounded wait so systemd can
+        restart a clean instance.
+        """
+        with self._state_lock:
+            if not self._shutting_down:
+                self._shutting_down = True
+                self._shutdown_event.set()
+            session = self._session
+            monitor = self._handle_release_monitor_thread
+            self._handle_release_monitor_active = False
+            if session is not None:
+                session.intent = "stop"
+                session.cancel_event.set()
+
+        # Stop ROS-only chassis workers before waiting for the action worker.
+        # They have independent events and never touch PallasSDK handles.
+        yaw_stopped = self.stop_yaw_control() is not False
+        linear_stopped = self.stop_all_linear_motion()
+
+        deadline = time.monotonic() + max(float(timeout_sec), 0.0)
+        if monitor is not None and monitor is not threading.current_thread():
+            monitor.join(
+                timeout=max(
+                    0.0,
+                    min(
+                        SHUTDOWN_MONITOR_JOIN_TIMEOUT_SEC,
+                        deadline - time.monotonic(),
+                    ),
+                )
+            )
+        worker = session.thread if session is not None else None
+        if worker is not None and worker is not threading.current_thread():
+            worker.join(timeout=max(0.0, deadline - time.monotonic()))
+
+        # An action's finally may have stopped a chassis worker while it was
+        # unwinding; make the final zero idempotently after the join as well.
+        yaw_stopped = (self.stop_yaw_control() is not False) and yaw_stopped
+        linear_stopped = self.stop_all_linear_motion() and linear_stopped
+        worker_alive = worker is not None and worker.is_alive()
+        monitor_alive = monitor is not None and monitor.is_alive()
+        if worker_alive or monitor_alive or not linear_stopped or not yaw_stopped:
+            self.get_logger().error(
+                "shutdown 在有界等待内未完成："
+                f"action_alive={worker_alive} monitor_alive={monitor_alive} "
+                f"linear_stopped={linear_stopped} yaw_stopped={yaw_stopped}；"
+                "禁止提前销毁 ROS/SDK 资源"
+            )
+            return False
+        return True
 
     def _prepare_handle_release_monitor_locked(self) -> Optional[threading.Thread]:
         """Reserve SDK ownership probing while holding ``_state_lock``."""
-        if self._handle_release_monitor_active:
+        if self._shutting_down or self._handle_release_monitor_active:
             return None
         self._handle_release_monitor_active = True
         worker = threading.Thread(
@@ -2204,7 +2435,7 @@ class DualArmActionNode(Node):
         if self.dual_enabled:
             arm_targets.append(("左臂", LEFT_ARM_IP))
 
-        while rclpy.ok():
+        while rclpy.ok() and not self._shutdown_event.is_set():
             with self._state_lock:
                 if not self._handle_release_monitor_active:
                     return
@@ -2254,7 +2485,7 @@ class DualArmActionNode(Node):
                     self._handle_release_monitor_thread = None
                     # Publish while the connection gate is still held, so a
                     # newly accepted command can only publish busy after ready.
-                    self._status("ready")
+                    self._status_locked("ready")
                 self.get_logger().info(
                     "外部控制连接已释放；探测连接已去使能并断连，发布 ready"
                 )
@@ -2265,7 +2496,7 @@ class DualArmActionNode(Node):
                     "外部控制释放探测遇到非 -20035 错误；保持 handle_busy："
                     f"{unexpected_error}"
                 )
-            time.sleep(HANDLE_RELEASE_PROBE_INTERVAL_SEC)
+            self._shutdown_event.wait(HANDLE_RELEASE_PROBE_INTERVAL_SEC)
 
     def _e_stop_status(self) -> Optional[str]:
         """Return the externally observed E-stop state without touching SDK."""
@@ -2483,6 +2714,7 @@ class DualArmActionNode(Node):
             self._chassis_progress_window_started = time.monotonic()
             self._chassis_progress_window_yaw = self._continuous_yaw
             self._chassis_failure_reason = None
+            self._chassis_stop_event = threading.Event()
             self._chassis_thread = threading.Thread(
                 target=self._yaw_control_task,
                 name="unified-yaw-control",
@@ -2502,11 +2734,17 @@ class DualArmActionNode(Node):
                 with self._chassis_lock:
                     active = self._chassis_active
                     cancel_event = self._chassis_cancel_event
+                    stop_event = getattr(self, "_chassis_stop_event", None)
                     deadline = self._chassis_deadline
                     target = self._target_yaw
                     current = self._continuous_yaw
                     kp = self._chassis_kp
-                    if not active or cancel_event is None or cancel_event.is_set():
+                    if (
+                        not active
+                        or cancel_event is None
+                        or cancel_event.is_set()
+                        or (stop_event is not None and stop_event.is_set())
+                    ):
                         break
                     if target is not None:
                         error = target - current
@@ -2651,9 +2889,12 @@ class DualArmActionNode(Node):
         finally:
             self._publish_chassis_speed(0.0, 0.0)
 
-    def stop_yaw_control(self) -> None:
+    def stop_yaw_control(self) -> bool:
         with self._chassis_lock:
             self._chassis_active = False
+            stop_event = getattr(self, "_chassis_stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
             worker = self._chassis_thread
             self._chassis_thread = None
             self._chassis_deadline = None
@@ -2661,12 +2902,16 @@ class DualArmActionNode(Node):
             self._chassis_reached_samples = 0
             self._chassis_max_commanded_travel_rad = None
             self._chassis_commanded_travel_rad = 0.0
-        self._publish_chassis_speed(0.0, 0.0)
         if worker is not None and worker.is_alive():
             worker.join(timeout=2.0)
             if worker.is_alive():
                 self.get_logger().warn("chassis yaw worker did not exit within 2s")
+        alive = worker is not None and worker.is_alive()
+        # Publish zero only after the worker has observed its private stop
+        # event.  This prevents a final non-zero command from racing the stop.
+        self._publish_chassis_speed(0.0, 0.0)
         self.set_mode("idle")
+        return not alive
 
     def start_linear_motion(
         self,
@@ -2675,26 +2920,60 @@ class DualArmActionNode(Node):
         distance: float,
     ) -> threading.Thread:
         duration = abs(float(distance) / float(speed))
+        stop_event = threading.Event()
 
         def run_linear() -> None:
             try:
                 deadline = time.monotonic() + duration
-                while not cancel_event.is_set() and time.monotonic() < deadline:
+                while (
+                    not cancel_event.is_set()
+                    and not stop_event.is_set()
+                    and time.monotonic() < deadline
+                ):
                     self._publish_chassis_speed(speed, 0.0)
-                    time.sleep(0.05)
+                    stop_event.wait(0.05)
             finally:
                 self._publish_chassis_speed(0.0, 0.0)
+                with self._linear_workers_lock:
+                    self._linear_workers.pop(id(threading.current_thread()), None)
 
         worker = threading.Thread(target=run_linear, name="unified-linear-control", daemon=True)
+        # Keep the public return type compatible with existing action code,
+        # while attaching a private cancellation handle for stop/shutdown.
+        worker._linear_stop_event = stop_event  # type: ignore[attr-defined]
+        with self._linear_workers_lock:
+            self._linear_workers[id(worker)] = (worker, stop_event)
         worker.start()
         return worker
 
-    def stop_linear_motion(self, worker: threading.Thread) -> None:
-        self._publish_chassis_speed(0.0, 0.0)
+    def stop_linear_motion(self, worker: threading.Thread) -> bool:
+        stop_event = getattr(worker, "_linear_stop_event", None)
+        if isinstance(stop_event, threading.Event):
+            stop_event.set()
         if worker.is_alive():
             worker.join(timeout=2.0)
-            if worker.is_alive():
-                self.get_logger().warn("chassis linear worker did not exit within 2s")
+        alive = worker.is_alive()
+        if alive:
+            self.get_logger().warn("chassis linear worker did not exit within 2s")
+        # The worker's finally block and this final write are both after the
+        # cancellation/join, so no later non-zero command from this worker can
+        # overwrite the stop request.
+        self._publish_chassis_speed(0.0, 0.0)
+        with self._linear_workers_lock:
+            self._linear_workers.pop(id(worker), None)
+        return not alive
+
+    def stop_all_linear_motion(self) -> bool:
+        """Cancel and join every linear worker owned by this chassis object."""
+        with self._linear_workers_lock:
+            workers = [worker for worker, _ in self._linear_workers.values()]
+        all_stopped = True
+        for worker in workers:
+            if not self.stop_linear_motion(worker):
+                all_stopped = False
+        if workers:
+            self._publish_chassis_speed(0.0, 0.0)
+        return all_stopped
 
     def _session_intent(self, session: ActionSession) -> str:
         with self._state_lock:
@@ -2747,8 +3026,11 @@ class DualArmActionNode(Node):
                 self._start_session_locked(command, "gozero")
                 status = "busy"
                 log = "开始执行 gozero"
+            # Commit the availability transition while the session gate is
+            # still held.  The worker cannot publish a terminal state before
+            # this busy sample, and a competing command cannot overtake it.
+            self._status_locked(status)
         self.get_logger().warn(log)
-        self._status(status)
 
     def _diagnostic_codes(self, arms: DualArmActions, exc: Exception) -> frozenset:
         codes = set(extract_error_codes(exc))
@@ -2756,6 +3038,12 @@ class DualArmActionNode(Node):
             codes.update(arm_codes)
         for arm_codes in arms._last_controller_error_codes.values():
             codes.update(arm_codes)
+        if arms.native_call_in_flight():
+            self.get_logger().warn(
+                "原生 SDK 调用仍未返回；延后 controller diagnostics，"
+                f"避免跨线程访问句柄：{arms.native_call_details()}"
+            )
+            return frozenset(codes)
         for arm in arms.active_arms:
             codes.update(extract_error_codes(arms._controller_errors(arm)))
         return frozenset(codes)
@@ -2958,9 +3246,11 @@ class DualArmActionNode(Node):
         # including one targeted as dual, without connecting either controller.
         if not self.dual_enabled and action in DUAL_ONLY_ACTIONS:
             with self._state_lock:
+                if self._shutting_down:
+                    return
                 busy = self._session is not None
-            status = "busy" if busy else "single_not_support"
-            self._status(status)
+                status = "busy" if busy else "single_not_support"
+                self._status_locked(status)
             self.get_logger().info(
                 f"单臂能力收到双臂专属动作 {command!r}：返回 {status}"
             )
@@ -2999,6 +3289,8 @@ class DualArmActionNode(Node):
                     self._status("recover_required")
                 return
         with self._state_lock:
+            if self._shutting_down:
+                return
             if self._session is not None:
                 log = "机械臂动作正在执行；普通新指令被拒绝"
                 status = "busy"
@@ -3012,8 +3304,10 @@ class DualArmActionNode(Node):
                 self._start_session_locked(command, action)
                 log = f"开始执行 {self.arm_mode} 能力动作：{command}"
                 status = "busy"
+            # Publish under the same session lock.  A fast worker cannot
+            # finish and publish ready before this command's busy sample.
+            self._status_locked(status)
         self.get_logger().info(log)
-        self._status(status)
 
     def _run(self, session: ActionSession) -> None:
         command, action = session.command, session.action
@@ -3180,28 +3474,31 @@ class DualArmActionNode(Node):
                     deferred_gozero = (
                         outcome in {"completed", "gozero_deferred"}
                         and session.intent == "gozero"
+                        and not self._shutting_down
                     )
                     self._session = None
                     if deferred_gozero:
                         self._start_session_locked("gozero", "gozero")
+                        # Keep the new session's busy state ahead of any
+                        # terminal publication from this old worker.
+                        self._status_locked("busy")
                     elif outcome == "handle_busy" and not self._physical_alarm_latched:
                         handle_monitor_worker = self._prepare_handle_release_monitor_locked()
+                        self._status_locked("handle_busy")
+                    else:
+                        # The session identity check is essential: an old
+                        # worker must never publish ready/failed after another
+                        # session has taken ownership of the state gate.
+                        self._status_locked(
+                            self._e_stop_status() or terminal_state
+                        )
             if deferred_gozero:
                 self.get_logger().info("完成阶段收到的 gozero 请求已排入新的安全会话")
-                self._status("busy")
             elif handle_monitor_worker is not None:
                 # Publish once after the rejected action session has released
                 # all owned resources, then let the dedicated worker determine
                 # the real handle-disconnect transition.
-                self._status("handle_busy")
                 handle_monitor_worker.start()
-            else:
-                # A command arriving while close() releases hand/controller
-                # resources is correctly rejected as busy.  Do not let that
-                # transient rejection overwrite this completed session's
-                # terminal status forever: publish only after _session has
-                # been cleared.  An externally observed E-stop always wins.
-                self._status(self._e_stop_status() or terminal_state)
 
 
 def main(args=None) -> None:
@@ -3212,6 +3509,15 @@ def main(args=None) -> None:
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        # Let the action worker own its SDK cleanup.  ROS resources are
+        # destroyed only after the bounded shutdown handshake; if a native
+        # call is still blocked, terminate without cross-thread SDK access so
+        # systemd can restart a clean process.
+        if not node.shutdown():
+            node.get_logger().fatal(
+                "动作线程未能在退出期限内收尾；进程将退出，避免跨线程清理 SDK"
+            )
+            os._exit(1)
         node.destroy_node()
         try:
             if rclpy.ok():

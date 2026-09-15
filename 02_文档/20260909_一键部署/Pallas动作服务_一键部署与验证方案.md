@@ -5,7 +5,7 @@
 当前 Python 基线 SHA-256：
 
 ```text
-a0a8d0f0b8e4ae07fa15b160428bf15d98ca1b9e8f6e6bd57a2f0fadbfa97725
+a1b612f0d60c6edb0a1a6eaae73f90525eb0031595d8b092acd30decb4d9e4c7
 ```
 
 后续更新 Python 后，应使用该次发布的新哈希。
