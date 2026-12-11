@@ -1,0 +1,15 @@
+{
+  "version": "20261210_EMI_急停松开自动ready",
+  "date": "2026-12-10",
+  "tests": {"discovered": 116, "passed": 113, "skipped": 3, "failed": 0, "elapsed_seconds": 47.292},
+  "command": "python -m unittest test_offline test_single_actions test_action_session test_recovery test_hand_clearance -q",
+  "skips": "Original-source AST parity references unavailable from relocated project",
+  "covered": ["idle E-stop release auto-ready without SDK", "release waits for active session cleanup", "cleanup ending while E-stop pressed then release", "new E-stop revokes pending recovery", "independent physical fault remains latched", "incomplete diagnostics prevent auto-ready", "unsafe cleanup prevents ready", "no continuation of interrupted action or queued gozero", "manual recover compatibility"],
+  "robot_deployment_performed": true,
+  "deployment_date": "2026-12-10",
+  "deployment_mode_verified": "single",
+  "physical_estop_test_performed_by_agent": false,
+  "user_feedback": "User confirmed recovery problem fixed on one deployed machine; not blanket motion acceptance",
+  "publication_session_tests": {"date": "2026-12-11", "module": "test_action_session", "passed": 33, "failed": 0},
+  "motion_or_power_command_sent_to_robot": false
+}
